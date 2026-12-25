@@ -62,6 +62,7 @@ static int parse_cli(int argc, char **argv) {
     };
 
     int opt;
+    int initial_size_set = 0;
     while ((opt = getopt_long(argc, argv, "p:t:i:m:l:h", long_opts, NULL)) != -1) {
         switch (opt) {
             case 'p': {
@@ -89,6 +90,7 @@ static int parse_cli(int argc, char **argv) {
                     fprintf(stderr, "Invalid cache-initial-size: %s\n", optarg);
                     return -1;
                 }
+                initial_size_set = 1;
                 break;
             }
             case 'm': {
@@ -118,9 +120,13 @@ static int parse_cli(int argc, char **argv) {
     }
 
     if (g_config.cache_initial_size > g_config.cache_max_size) {
-        fprintf(stderr, "Error: --cache-initial-size (%zu) cannot exceed --cache-max-size (%zu)\n",
-                g_config.cache_initial_size, g_config.cache_max_size);
-        return -1;
+        if (!initial_size_set) {
+            g_config.cache_initial_size = g_config.cache_max_size;
+        } else {
+            fprintf(stderr, "Error: --cache-initial-size (%zu) cannot exceed --cache-max-size (%zu)\n",
+                    g_config.cache_initial_size, g_config.cache_max_size);
+            return -1;
+        }
     }
 
     return 0;
@@ -286,3 +292,5 @@ int main(int argc, char **argv) {
     log_destroy();
     return 0;
 }
+
+

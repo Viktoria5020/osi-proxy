@@ -1,5 +1,6 @@
 // upstream.c — пул серверных потоков с мультиплексированием poll(), неблокирующим I/O,
-// таймаутом 10с и корректной обработкой промежуточных ответов
+// неблокирующим DNS-резолвом с таймаутом 10с, буфером заголовков до 64 КБ,
+// поиском конца заголовков через memmem() и пропуском промежуточных 1xx-ответов
 
 #include "proxy.h"
 #include <arpa/inet.h>
@@ -14,16 +15,20 @@
 #include <unistd.h>
 
 typedef enum {
-    UP_CONNECTING = 0,
+    UP_RESOLVING = 0,
+    UP_CONNECTING,
     UP_SEND_REQ,
     UP_READ_HDR,
     UP_READ_BODY
 } up_state_t;
 
+typedef struct dns_request dns_request_t;
+
 typedef struct upstream_conn {
     int fd;
     up_state_t state;
     cache_entry_t *entry;
+    dns_request_t *dns_req;
     int64_t last_activity_ms;
     int paused;
 
@@ -59,10 +64,11 @@ static upstream_worker_t *g_up_workers = NULL;
 static int g_up_num_workers = 0;
 static _Atomic unsigned int g_up_rr = 0;
 
+// ===================== Non-blocking DNS resolution =====================
 
-typedef struct dns_request {
+struct dns_request {
     pthread_mutex_t mutex;
-    pthread_cond_t cond;
+    int worker_id;
     int done;
     int abandoned;
     struct addrinfo *addr;
@@ -70,7 +76,7 @@ typedef struct dns_request {
     char error_msg[256];
     char host[256];
     char port[16];
-} dns_request_t;
+};
 
 static pthread_mutex_t g_dns_shutdown_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_dns_shutdown_cond  = PTHREAD_COND_INITIALIZER;
@@ -91,9 +97,38 @@ static void dns_track_end(void) {
     pthread_mutex_unlock(&g_dns_shutdown_mutex);
 }
 
-// Выполняется в отдельном detach-потоке. Блокирующий getaddrinfo(). По завершении либо заполняет результат (и будит ожидающего),
-// либо сам освобождает req, если вызывающий уже ушёл по таймауту.
-static void* dns_lookup_thread(void *arg) {
+static void dns_request_destroy(dns_request_t *req) {
+    if (!req) {
+        return;
+    }
+    if (req->addr) {
+        freeaddrinfo(req->addr);
+    }
+    pthread_mutex_destroy(&req->mutex);
+    free(req);
+}
+
+static void dns_request_release(dns_request_t *req) {
+    if (!req) {
+        return;
+    }
+    int caller_owns = 0;
+    pthread_mutex_lock(&req->mutex);
+    if (req->done) {
+        caller_owns = 1;
+    } else {
+        req->abandoned = 1;
+    }
+    pthread_mutex_unlock(&req->mutex);
+    if (caller_owns) {
+        dns_request_destroy(req);
+    }
+}
+
+// Выполняется в отдельном detach-потоке. Блокирующий getaddrinfo() — здесь,
+// а не в upstream-воркере. По завершении либо заполняет результат и будит
+// воркер через wake_pipe, либо сам освобождает req, если воркер уже отказался.
+static void *dns_lookup_thread(void *arg) {
     dns_request_t *req = (dns_request_t *)arg;
 
     struct addrinfo hints;
@@ -107,9 +142,10 @@ static void* dns_lookup_thread(void *arg) {
     pthread_mutex_lock(&req->mutex);
     if (req->abandoned) {
         pthread_mutex_unlock(&req->mutex);
-        if (addr) freeaddrinfo(addr);
+        if (addr) {
+            freeaddrinfo(addr);
+        }
         pthread_mutex_destroy(&req->mutex);
-        pthread_cond_destroy(&req->cond);
         free(req);
         dns_track_end();
         return NULL;
@@ -120,46 +156,33 @@ static void* dns_lookup_thread(void *arg) {
     if (rc != 0) {
         snprintf(req->error_msg, sizeof(req->error_msg), "%s", gai_strerror(rc));
     }
-    pthread_cond_signal(&req->cond);
+    // Будим воркер под req->mutex: пока он держится, воркер не заберёт req и не завершится.
+    upstream_pool_wake_worker(req->worker_id);
     pthread_mutex_unlock(&req->mutex);
 
     dns_track_end();
     return NULL;
 }
 
-// Резолв с ограничением по времени.
-// Возврат 0 — успех (*res_out заполнен); -1 — ошибка (*err_code_out = 502/504/500).
-static int resolve_host_with_timeout(const char *host, const char *port, int timeout_ms, struct addrinfo **res_out, int *timed_out, int *err_code_out,  char *err_msg, size_t err_msg_sz) {
-    *timed_out = 0;
-    *err_code_out = 500;
-    if (err_msg_sz > 0) err_msg[0] = '\0';
+static dns_request_t *start_dns_resolve(const char *host, const char *port,
+                                        int worker_id,
+                                        char *err_msg, size_t err_msg_sz) {
+    if (err_msg_sz > 0) {
+        err_msg[0] = '\0';
+    }
 
     dns_request_t *req = calloc(1, sizeof(*req));
     if (!req) {
         snprintf(err_msg, err_msg_sz, "Out of memory");
-        return -1;
+        return NULL;
     }
-
     if (pthread_mutex_init(&req->mutex, NULL) != 0) {
         free(req);
         snprintf(err_msg, err_msg_sz, "pthread_mutex_init failed");
-        return -1;
+        return NULL;
     }
 
-    pthread_condattr_t cattr;
-    int rc_attr = pthread_condattr_init(&cattr);
-    if (rc_attr == 0) {
-        rc_attr = pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
-    }
-    if (rc_attr != 0 || pthread_cond_init(&req->cond, &cattr) != 0) {
-        if (rc_attr == 0) pthread_condattr_destroy(&cattr);
-        pthread_mutex_destroy(&req->mutex);
-        free(req);
-        snprintf(err_msg, err_msg_sz, "pthread_cond_init failed");
-        return -1;
-    }
-    pthread_condattr_destroy(&cattr);
-
+    req->worker_id = worker_id;
     snprintf(req->host, sizeof(req->host), "%s", host);
     snprintf(req->port, sizeof(req->port), "%s", port);
 
@@ -169,54 +192,12 @@ static int resolve_host_with_timeout(const char *host, const char *port, int tim
     if (pthread_create(&thr, NULL, dns_lookup_thread, req) != 0) {
         dns_track_end();
         pthread_mutex_destroy(&req->mutex);
-        pthread_cond_destroy(&req->cond);
         free(req);
         snprintf(err_msg, err_msg_sz, "Failed to create DNS resolver thread");
-        return -1;
+        return NULL;
     }
     pthread_detach(thr);
-
-    struct timespec now_ts;
-    clock_gettime(CLOCK_MONOTONIC, &now_ts);
-    int64_t deadline_ns = (int64_t)now_ts.tv_sec * 1000000000LL
-                        + (int64_t)now_ts.tv_nsec
-                        + (int64_t)timeout_ms * 1000000LL;
-    struct timespec deadline_ts;
-    deadline_ts.tv_sec  = (time_t)(deadline_ns / 1000000000LL);
-    deadline_ts.tv_nsec = (long)(deadline_ns % 1000000000LL);
-
-    pthread_mutex_lock(&req->mutex);
-    while (!req->done) {
-        int wr = pthread_cond_timedwait(&req->cond, &req->mutex, &deadline_ts);
-        if (wr == ETIMEDOUT) {
-            if (req->done) break;
-            req->abandoned = 1;
-            pthread_mutex_unlock(&req->mutex);
-            *timed_out = 1;
-            *err_code_out = 504;
-            snprintf(err_msg, err_msg_sz, "DNS resolution timed out after %d ms", timeout_ms);
-            // req освободит dns_lookup_thread
-            return -1;
-        }
-    }
-
-    int ge = req->error_code;
-    struct addrinfo *addr = req->addr;
-    if (ge != 0) {
-        snprintf(err_msg, err_msg_sz, "%s", req->error_msg);
-    }
-    pthread_mutex_unlock(&req->mutex);
-
-    pthread_mutex_destroy(&req->mutex);
-    pthread_cond_destroy(&req->cond);
-    free(req);
-
-    if (ge != 0) {
-        *err_code_out = 502;
-        return -1;
-    }
-    *res_out = addr;
-    return 0;
+    return req;
 }
 
 // Ожидание завершения in-flight DNS-резолвов при shutdown (best-effort).
@@ -234,11 +215,14 @@ static void wait_dns_idle(int timeout_ms) {
     while (g_dns_inflight > 0) {
         int wr = pthread_cond_timedwait(&g_dns_shutdown_cond,
                                         &g_dns_shutdown_mutex, &deadline);
-        if (wr == ETIMEDOUT) break;
+        if (wr == ETIMEDOUT) {
+            break;
+        }
     }
     pthread_mutex_unlock(&g_dns_shutdown_mutex);
 }
 
+// ===================== worker internals =====================
 
 static void up_conn_destroy(upstream_worker_t *w, upstream_conn_t *u) {
     if (u->prev) {
@@ -251,6 +235,10 @@ static void up_conn_destroy(upstream_worker_t *w, upstream_conn_t *u) {
     }
     w->conn_count--;
 
+    if (u->dns_req) {
+        dns_request_release(u->dns_req);
+        u->dns_req = NULL;
+    }
     if (u->fd >= 0) {
         close(u->fd);
     }
@@ -323,34 +311,8 @@ static char *build_upstream_request(cache_entry_t *e, size_t *out_len) {
     return buf;
 }
 
-static void start_upstream_job(upstream_worker_t *w, cache_entry_t *e) {
-    if (atomic_load(&g_shutdown)) {
-        cache_set_error(e, 503, "Proxy shutting down");
-        cache_fetch_finish(e);
-        return;
-    }
-
-    cache_set_upstream_worker(e, w->id);
-
-    struct addrinfo *res = NULL;
-    int dns_timed_out = 0;
-    int dns_err_code = 502;
-    char dns_err_msg[256] = {0};
-    if (resolve_host_with_timeout(e->host, e->port, UPSTREAM_TIMEOUT_MS,
-                                  &res, &dns_timed_out, &dns_err_code,
-                                  dns_err_msg, sizeof(dns_err_msg)) < 0) {
-        if (dns_timed_out) {
-            log_msg(LOG_ERROR, "DNS timeout (fd=-, url=%s): %s", e->url, dns_err_msg);
-        } else {
-            log_msg(LOG_ERROR, "DNS resolution failed (fd=-, url=%s): %s", e->url, dns_err_msg);
-        }
-        cache_set_error(e, dns_err_code,
-                        dns_timed_out ? "DNS resolution timed out"
-                                      : "Failed to resolve upstream hostname");
-        cache_fetch_finish(e);
-        return;
-    }
-
+static int start_upstream_connect(upstream_conn_t *u, struct addrinfo *res) {
+    cache_entry_t *e = u->entry;
     int fd = -1;
     int connected_now = 0;
     int last_err = 0;
@@ -385,8 +347,7 @@ static void start_upstream_job(upstream_worker_t *w, cache_entry_t *e) {
     if (fd < 0) {
         log_msg(LOG_ERROR, "Upstream connect failed (url=%s): %s", e->url, strerror(last_err));
         cache_set_error(e, 502, "Failed to connect to upstream server");
-        cache_fetch_finish(e);
-        return;
+        return -1;
     }
 
     size_t req_len = 0;
@@ -395,36 +356,67 @@ static void start_upstream_job(upstream_worker_t *w, cache_entry_t *e) {
         log_msg(LOG_ERROR, "Out of memory building upstream request (fd=%d, url=%s)", fd, e->url);
         close(fd);
         cache_set_error(e, 500, "Internal memory allocation error");
+        return -1;
+    }
+
+    char *hdr_buf = malloc(8192);
+    if (!hdr_buf) {
+        log_msg(LOG_ERROR, "Out of memory allocating header buffer (fd=%d, url=%s)", fd, e->url);
+        free(req_buf);
+        close(fd);
+        cache_set_error(e, 500, "Internal memory allocation error");
+        return -1;
+    }
+
+    u->fd = fd;
+    u->state = connected_now ? UP_SEND_REQ : UP_CONNECTING;
+    u->last_activity_ms = now_monotonic_ms();
+    u->req_buf = req_buf;
+    u->req_len = req_len;
+    u->req_sent = 0;
+    u->hdr_cap = 8192;
+    u->hdr_buf = hdr_buf;
+    u->hdr_len = 0;
+    return 0;
+}
+
+static void start_upstream_job(upstream_worker_t *w, cache_entry_t *e) {
+    if (atomic_load(&g_shutdown)) {
+        cache_set_error(e, 503, "Proxy shutting down");
+        cache_fetch_finish(e);
+        return;
+    }
+    if (cache_should_abort_upstream(e)) {
+        cache_fetch_finish(e);
+        return;
+    }
+
+    cache_set_upstream_worker(e, w->id);
+
+    char dns_err_msg[256] = {0};
+    dns_request_t *req = start_dns_resolve(e->host, e->port, w->id,
+                                           dns_err_msg, sizeof(dns_err_msg));
+    if (!req) {
+        log_msg(LOG_ERROR, "DNS start failed (fd=-, url=%s): %s", e->url, dns_err_msg);
+        cache_set_error(e, 500, dns_err_msg[0] ? dns_err_msg : "Failed to start DNS resolution");
         cache_fetch_finish(e);
         return;
     }
 
     upstream_conn_t *u = calloc(1, sizeof(*u));
     if (!u) {
-        log_msg(LOG_ERROR, "Out of memory allocating upstream_conn (fd=%d, url=%s)", fd, e->url);
-        free(req_buf);
-        close(fd);
+        log_msg(LOG_ERROR, "Out of memory allocating upstream_conn (url=%s)", e->url);
+        dns_request_release(req);
         cache_set_error(e, 500, "Internal memory allocation error");
         cache_fetch_finish(e);
         return;
     }
 
-    u->fd = fd;
+    u->fd = -1;
     u->entry = e;
-    u->state = connected_now ? UP_SEND_REQ : UP_CONNECTING;
+    u->state = UP_RESOLVING;
+    u->dns_req = req;
     u->last_activity_ms = now_monotonic_ms();
-    u->req_buf = req_buf;
-    u->req_len = req_len;
-    u->hdr_cap = 8192;
-    u->hdr_buf = malloc(u->hdr_cap);
-    if (!u->hdr_buf) {
-        free(u->req_buf);
-        close(fd);
-        free(u);
-        cache_set_error(e, 500, "Internal memory allocation error");
-        cache_fetch_finish(e);
-        return;
-    }
 
     u->next = w->conns;
     if (w->conns) {
@@ -477,16 +469,17 @@ static void handle_upstream_io(upstream_worker_t *w, upstream_conn_t *u, short r
     }
 
     if (u->state == UP_READ_HDR) {
+        const size_t max_hdr_cap = (size_t)MAX_RESP_HEADER_SIZE + 1;
         for (;;) {
             if (u->hdr_len + 1 >= u->hdr_cap) {
-                if (u->hdr_cap >= MAX_RESP_HEADER_SIZE) {
+                if (u->hdr_cap >= max_hdr_cap) {
                     log_msg(LOG_ERROR, "Upstream response headers too large (fd=%d, url=%s)",
                             u->fd, u->entry->url);
                     cache_set_error(u->entry, 502, "Upstream response headers too large");
                     up_conn_destroy(w, u);
                     return;
                 }
-                size_t new_cap = MIN(u->hdr_cap * 2, (size_t)MAX_RESP_HEADER_SIZE);
+                size_t new_cap = MIN(u->hdr_cap * 2, max_hdr_cap);
                 char *tmp = realloc(u->hdr_buf, new_cap);
                 if (!tmp) {
                     cache_set_error(u->entry, 500, "Out of memory");
@@ -497,6 +490,7 @@ static void handle_upstream_io(upstream_worker_t *w, upstream_conn_t *u, short r
                 u->hdr_cap = new_cap;
             }
 
+            size_t prev_len = u->hdr_len;
             ssize_t n = recv(u->fd, u->hdr_buf + u->hdr_len, u->hdr_cap - u->hdr_len - 1, 0);
             if (n > 0) {
                 u->hdr_len += (size_t)n;
@@ -507,8 +501,11 @@ static void handle_upstream_io(upstream_worker_t *w, upstream_conn_t *u, short r
                 // 1xx (100 Continue, 103 Early Hints и т.п.) — пропускаем и
                 // пытаемся разобрать следующий; финальный (pr == 0) — принимаем.
                 int headers_done = 0;
+                size_t scan_from = (prev_len >= 3) ? (prev_len - 3) : 0;
                 while (!headers_done) {
-                    char *hdr_end = strstr(u->hdr_buf, "\r\n\r\n");
+                    char *hdr_end = memmem(u->hdr_buf + scan_from,
+                                           u->hdr_len - scan_from,
+                                           "\r\n\r\n", 4);
                     if (!hdr_end) {
                         break; // неполные заголовки — ждём ещё данных
                     }
@@ -532,6 +529,7 @@ static void handle_upstream_io(upstream_worker_t *w, upstream_conn_t *u, short r
                         }
                         u->hdr_len = rem;
                         u->hdr_buf[u->hdr_len] = '\0';
+                        scan_from = 0; // буфер сдвинут — следующий блок ищем с начала
                         continue; // возможно, в буфере уже есть следующий блок
                     }
 
@@ -737,6 +735,62 @@ static void *upstream_worker_fn(void *arg) {
                 continue;
             }
 
+            if (u->state == UP_RESOLVING) {
+                int done = 0;
+                int ge = 0;
+                struct addrinfo *addr = NULL;
+                char err_msg[256] = {0};
+
+                pthread_mutex_lock(&u->dns_req->mutex);
+                if (u->dns_req->done) {
+                    done = 1;
+                    ge = u->dns_req->error_code;
+                    addr = u->dns_req->addr;
+                    u->dns_req->addr = NULL;
+                    if (ge != 0) {
+                        memcpy(err_msg, u->dns_req->error_msg, sizeof(err_msg));
+                        err_msg[sizeof(err_msg) - 1] = '\0';
+                    }
+                }
+                pthread_mutex_unlock(&u->dns_req->mutex);
+
+                if (done) {
+                    dns_request_destroy(u->dns_req);
+                    u->dns_req = NULL;
+                    if (ge != 0) {
+                        log_msg(LOG_ERROR, "DNS resolution failed (fd=-, url=%s): %s",
+                                u->entry->url, err_msg);
+                        cache_set_error(u->entry, 502, "Failed to resolve upstream hostname");
+                        up_conn_destroy(w, u);
+                        u = next;
+                        continue;
+                    }
+                    if (start_upstream_connect(u, addr) < 0) {
+                        up_conn_destroy(w, u);
+                        u = next;
+                        continue;
+                    }
+                    now = now_monotonic_ms();
+                    // u->state стал UP_CONNECTING или UP_SEND_REQ — попадает в poll() ниже
+                } else {
+                    int64_t elapsed = now - u->last_activity_ms;
+                    if (elapsed >= UPSTREAM_TIMEOUT_MS) {
+                        log_msg(LOG_ERROR, "DNS timeout after 10s (fd=-, url=%s)", u->entry->url);
+                        cache_set_error(u->entry, 504, "DNS resolution timed out");
+                        up_conn_destroy(w, u);
+                        u = next;
+                        continue;
+                    }
+                    int rem = (int)(UPSTREAM_TIMEOUT_MS - elapsed);
+                    if (rem < 1) rem = 1;
+                    if (timeout_ms < 0 || rem < timeout_ms) {
+                        timeout_ms = rem;
+                    }
+                    u = next;
+                    continue;
+                }
+            }
+
             if (u->state == UP_READ_BODY) {
                 int should_pause = cache_should_pause_upstream(u->entry);
                 if (should_pause) {
@@ -886,6 +940,7 @@ void upstream_pool_join(void) {
 }
 
 void upstream_pool_destroy(void) {
+    // Даём завершиться in-flight DNS-резолвам, чтобы не терять память.
     wait_dns_idle(3000);
 
     if (!g_up_workers) {
@@ -900,3 +955,4 @@ void upstream_pool_destroy(void) {
     g_up_workers = NULL;
     g_up_num_workers = 0;
 }
+

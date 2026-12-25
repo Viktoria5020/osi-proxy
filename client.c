@@ -90,6 +90,12 @@ static void session_destroy(client_worker_t *w, client_session_t *s) {
     free(s);
 }
 
+static int session_wants_pollout(const client_session_t *s) {
+    return s->state == CS_SEND_RESP_HDR ||
+           s->state == CS_SEND_ERROR ||
+           (s->state == CS_STREAM_BODY && s->send_pos < s->send_len);
+}
+
 static void session_fail(client_session_t *s, int code, const char *detail) {
     log_msg(code >= 500 ? LOG_ERROR : LOG_WARN,
             "Client error %d (fd=%d, url=%s): %s",
@@ -110,6 +116,7 @@ static void session_fail(client_session_t *s, int code, const char *detail) {
         s->send_pos = 0;
     }
     s->state = CS_SEND_ERROR;
+    s->last_activity_ms = now_monotonic_ms();
 }
 
 static int flush_send_buf(client_session_t *s) {
@@ -156,6 +163,7 @@ static void advance_from_cache(client_worker_t *w, client_session_t *s) {
         s->resp_hdr_len = hdr_len;
         s->resp_hdr_sent = 0;
         s->state = CS_SEND_RESP_HDR;
+        s->last_activity_ms = now_monotonic_ms();
     }
 
     if (s->state == CS_SEND_RESP_HDR) {
@@ -203,6 +211,7 @@ static void advance_from_cache(client_worker_t *w, client_session_t *s) {
             if (got > 0) {
                 s->send_len = got;
                 s->send_pos = 0;
+                s->last_activity_ms = now_monotonic_ms();
                 continue;
             }
             if (eof || err) {
@@ -283,13 +292,18 @@ static void handle_client_io(client_worker_t *w, client_session_t *s, short reve
                 }
                 return;
             }
+            size_t prev_len = s->req_len;
             ssize_t n = recv(s->fd, s->req_buf + s->req_len, space, 0);
             if (n > 0) {
                 s->req_len += (size_t)n;
                 s->req_buf[s->req_len] = '\0';
                 s->last_activity_ms = now_monotonic_ms();
 
-                char *hdr_end = strstr(s->req_buf, "\r\n\r\n");
+                size_t scan_from = (prev_len >= 3) ? (prev_len - 3) : 0;
+                char *hdr_end = memmem(s->req_buf + scan_from,
+                                       s->req_len - scan_from,
+                                       "\r\n\r\n", 4);
+
                 if (hdr_end) {
                     size_t pure_hdr_len = (size_t)(hdr_end - s->req_buf) + 4;
                     int err_code = 400;
@@ -461,6 +475,12 @@ static void *client_worker_fn(void *arg) {
                        (now - s->last_activity_ms) >= CLIENT_IDLE_TIMEOUT_MS) {
                 log_msg(LOG_WARN, "Client request read timeout (fd=%d)", s->fd);
                 session_destroy(w, s);
+            } else if (session_wants_pollout(s) &&
+                       (now - s->last_activity_ms) >= CLIENT_IDLE_TIMEOUT_MS) {
+                log_msg(LOG_WARN, "Client response write timeout (fd=%d, url=%s)",
+                        s->fd,
+                        s->parsed.canonical_url[0] ? s->parsed.canonical_url : "<unparsed>");
+                session_destroy(w, s);
             }
             s = next;
         }
@@ -491,20 +511,22 @@ static void *client_worker_fn(void *arg) {
         nfds_t nfds = 1;
         int timeout_ms = -1;
 
+        now = now_monotonic_ms();
         for (s = w->sessions; s; s = s->next) {
             short ev = 0;
             if (s->state == CS_READ_REQ_HDR || s->state == CS_READ_REQ_BODY) {
                 ev = POLLIN;
-                int rem = (int)(CLIENT_IDLE_TIMEOUT_MS - (now - s->last_activity_ms));
-                if (rem < 1) rem = 1;
-                if (timeout_ms < 0 || rem < timeout_ms) {
-                    timeout_ms = rem;
-                }
-            } else if (s->state == CS_SEND_RESP_HDR || s->state == CS_SEND_ERROR ||
-                       (s->state == CS_STREAM_BODY && s->send_pos < s->send_len)) {
+            } else if (session_wants_pollout(s)) {
                 ev = POLLOUT;
             }
             if (ev != 0) {
+                int64_t rem64 = (int64_t)CLIENT_IDLE_TIMEOUT_MS - (now - s->last_activity_ms);
+                if (rem64 < 1) rem64 = 1;
+                if (rem64 > CLIENT_IDLE_TIMEOUT_MS) rem64 = CLIENT_IDLE_TIMEOUT_MS;
+                int rem = (int)rem64;
+                if (timeout_ms < 0 || rem < timeout_ms) {
+                    timeout_ms = rem;
+                }
                 pfds[nfds].fd = s->fd;
                 pfds[nfds].events = ev;
                 pfds[nfds].revents = 0;

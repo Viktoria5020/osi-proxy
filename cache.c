@@ -599,44 +599,66 @@ int cache_check_headers(cache_entry_t *e, int *ready_out, int *err_code_out, cha
     return 0;
 }
 
+#define READ_SLICE_CAP 32
+
+typedef struct {
+    const uint8_t *src;
+    size_t len;
+} cache_slice_t;
+
+static size_t collect_read_slices_locked(cache_entry_t *e, cache_reader_t *reader, size_t max_len, cache_slice_t slices[READ_SLICE_CAP],
+                                         size_t *n_slices_out, cache_chunk_t **last_chunk_out, int *finished_last_out) {
+    cache_chunk_t *c = reader->cur_chunk;
+    if (!c || c->start_offset > reader->offset) {
+        c = e->chunks_head;
+    }
+    while (c && c->start_offset + c->len <= reader->offset) {
+        c = c->next;
+    }
+
+    size_t off = reader->offset;
+    size_t total = 0;
+    size_t ns = 0;
+    cache_chunk_t *last = NULL;
+    int finished_last = 0;
+
+    while (c && total < max_len && ns < READ_SLICE_CAP) {
+        size_t in_chunk = off - c->start_offset;
+        size_t avail = c->len - in_chunk;
+        size_t take = MIN(avail, max_len - total);
+        slices[ns].src = c->data + in_chunk;
+        slices[ns].len = take;
+        ns++;
+        total += take;
+        off += take;
+        last = c;
+        finished_last = (in_chunk + take == c->len);
+        c = c->next;
+    }
+
+    *n_slices_out = ns;
+    *last_chunk_out = last;
+    *finished_last_out = finished_last;
+    return total;
+}
+
 size_t cache_read_data(cache_entry_t *e, cache_reader_t *reader, uint8_t *out, size_t max_len, int *eof_out, int *err_out) {
     *eof_out = 0;
     *err_out = 0;
-    size_t copied = 0;
-    int wake_up_worker = -1;
+    if (max_len == 0) {
+        return 0;
+    }
+
+    cache_slice_t slices[READ_SLICE_CAP];
+    size_t n_slices = 0;
+    cache_chunk_t *last_chunk = NULL;
+    int finished_last = 0;
+    size_t total = 0;
 
     pthread_mutex_lock(&g_cache_mutex);
-
     if (reader->offset < e->total_bytes) {
-        cache_chunk_t *c = reader->cur_chunk;
-        if (!c || c->start_offset > reader->offset) {
-            c = e->chunks_head;
-        }
-        while (c && c->start_offset + c->len <= reader->offset) {
-            c = c->next;
-        }
-        while (c && copied < max_len) {
-            size_t in_chunk = reader->offset - c->start_offset;
-            size_t avail = c->len - in_chunk;
-            size_t take = MIN(avail, max_len - copied);
-            memcpy(out + copied, c->data + in_chunk, take);
-            copied += take;
-            reader->offset += take;
-            if (in_chunk + take == c->len) {
-                c = c->next;
-            }
-        }
-        reader->cur_chunk = c;
-
-        if (!e->cacheable) {
-            trim_uncacheable_locked(e);
-            if (e->upstream_paused && e->upstream_worker_id >= 0) {
-                size_t min_off = min_reader_offset_locked(e);
-                if (e->total_bytes - min_off < UNCACHEABLE_WINDOW_BYTES / 2) {
-                    wake_up_worker = e->upstream_worker_id;
-                }
-            }
-        }
+        total = collect_read_slices_locked(e, reader, max_len, slices,
+                                           &n_slices, &last_chunk, &finished_last);
     } else {
         if (e->state == ENTRY_ERROR) {
             *err_out = 1;
@@ -644,8 +666,38 @@ size_t cache_read_data(cache_entry_t *e, cache_reader_t *reader, uint8_t *out, s
         } else if (e->complete || e->state == ENTRY_READY) {
             *eof_out = 1;
         }
+        pthread_mutex_unlock(&g_cache_mutex);
+        return 0;
+    }
+    pthread_mutex_unlock(&g_cache_mutex);
+
+    if (total == 0) {
+        return 0;
     }
 
+    // Копируем вне g_cache_mutex: пока reader->offset не сдвинут и refcount > 0,
+    // ни trim_uncacheable_locked(), ни entry_free() не могут освободить эти чанки.
+    size_t copied = 0;
+    for (size_t i = 0; i < n_slices; i++) {
+        memcpy(out + copied, slices[i].src, slices[i].len);
+        copied += slices[i].len;
+    }
+
+    int wake_up_worker = -1;
+    pthread_mutex_lock(&g_cache_mutex);
+    reader->offset += copied;
+    if (last_chunk) {
+        reader->cur_chunk = finished_last ? last_chunk->next : last_chunk;
+    }
+    if (!e->cacheable) {
+        trim_uncacheable_locked(e);
+        if (e->upstream_paused && e->upstream_worker_id >= 0) {
+            size_t min_off = min_reader_offset_locked(e);
+            if (e->total_bytes - min_off < UNCACHEABLE_WINDOW_BYTES / 2) {
+                wake_up_worker = e->upstream_worker_id;
+            }
+        }
+    }
     pthread_mutex_unlock(&g_cache_mutex);
 
     if (wake_up_worker >= 0) {
