@@ -64,8 +64,6 @@ static upstream_worker_t *g_up_workers = NULL;
 static int g_up_num_workers = 0;
 static _Atomic unsigned int g_up_rr = 0;
 
-// ===================== Non-blocking DNS resolution =====================
-
 struct dns_request {
     pthread_mutex_t mutex;
     int worker_id;
@@ -164,9 +162,7 @@ static void *dns_lookup_thread(void *arg) {
     return NULL;
 }
 
-static dns_request_t *start_dns_resolve(const char *host, const char *port,
-                                        int worker_id,
-                                        char *err_msg, size_t err_msg_sz) {
+static dns_request_t *start_dns_resolve(const char *host, const char *port, int worker_id, char *err_msg, size_t err_msg_sz) {
     if (err_msg_sz > 0) {
         err_msg[0] = '\0';
     }
@@ -222,7 +218,6 @@ static void wait_dns_idle(int timeout_ms) {
     pthread_mutex_unlock(&g_dns_shutdown_mutex);
 }
 
-// ===================== worker internals =====================
 
 static void up_conn_destroy(upstream_worker_t *w, upstream_conn_t *u) {
     if (u->prev) {
@@ -848,7 +843,8 @@ static void *upstream_worker_fn(void *arg) {
             }
         }
     }
-
+    
+    // Graceful shutdown: всем активным соединениям ставим ошибку 503 и корректно закрываем
     while (w->conns) {
         upstream_conn_t *u = w->conns;
         cache_set_error(u->entry, 503, "Proxy shutting down");
